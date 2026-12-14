@@ -1,0 +1,348 @@
+name: Build 5G IPCC 锁卡版
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+env:
+  APP_BUNDLE_ID: com.kuke.lockipcc
+  APP_DISPLAY_NAME: 5G IPCC 锁卡版
+  # 激活验签：公钥/盐值必须与发码端 AirIPCC_授权系统 完全一致，否则出的码验不过
+  LICENSE_PUBLIC_KEY_BYTES: "63, 40, 23, 9, 20, 147, 85, 51, 80, 86, 78, 169, 42, 238, 170, 83, 42, 76, 100, 162, 67, 177, 62, 74, 69, 112, 225, 81, 169, 198, 204, 45"
+  LICENSE_SALT: AirIPCC-License-v1
+
+jobs:
+  # ================================================================
+  # IMSI 版：必须重编 Rust XCFramework，注入 al_read_device_info。
+  # 与原版不同，Rust 失败直接让整个 workflow 失败，绝不静默降级到
+  # 读不到 IMSI 的原版框架。
+  # ================================================================
+  build-rust:
+    runs-on: macos-15
+    steps:
+      - name: Checkout AirCard-iOS base
+        uses: actions/checkout@v4
+        with:
+          repository: Mak5er/AirCard-iOS
+          ref: main
+          path: base
+
+      - name: Checkout repo (patch.tar.gz)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Restore patch sources from tar.gz
+        run: |
+          echo "===== 仓库根目录实际内容（诊断用） ====="
+          ls -la repo/
+          echo "=========================================="
+          PATCH_TAR=""
+          for cand in repo/patch.tar.gz \
+                      "repo/upload/IMSI版/patch.tar.gz" \
+                      repo/upload/patch.tar.gz \
+                      repo/patch/patch.tar.gz; do
+            if [ -f "$cand" ]; then PATCH_TAR="$cand"; break; fi
+          done
+          if [ -z "$PATCH_TAR" ]; then
+            echo "::error::仓库里找不到 patch.tar.gz。已检查根目录和 upload 子目录。请把 patch.tar.gz 放到仓库根目录（与 .github 平级）。"
+            exit 1
+          fi
+          echo "使用 patch 包: $PATCH_TAR"
+          tar xzf "$PATCH_TAR"
+          test -f patch/inject_license.py || { echo "::error::patch 解压不完整"; exit 1; }
+          echo "patch 还原完成:"
+          find patch -type f | sort
+
+      # 版本约束（两个都要满足）：
+      #  1) 底座 vendor/idevice 用 edition = "2024"（Rust >=1.85），且其
+      #     Cargo.lock 里 time 0.3.55 / time-core 0.1.9 要求 Rust >=1.88；
+      #     plist 要求 time ^0.3.47，降 time 到 1.85 可用的版本会破坏依赖，
+      #     所以 Rust 必须 >=1.88。
+      #  2) Rust 1.88+ 用 LLVM 21，其目标文件属性 kind 102 需要新版 Apple ld；
+      #     Xcode 16.4(Apple LLVM 17) 会报 "unknown attribute kind (102)"。
+      #     runner 装有 Xcode 26.3(Apple LLVM 21)，下面 Select Xcode 26 即可读。
+      # 故：Rust 1.88 + Xcode 26.x 是唯一同时满足的组合。
+      - name: Select Xcode 26 (Apple LLVM 21, reads Rust 1.88 objects)
+        run: |
+          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$XC" ]; then echo "::error::runner 上找不到 Xcode 26.x"; exit 1; fi
+          sudo xcode-select -s "$XC"
+          echo "使用 $XC"; xcodebuild -version
+
+      - name: Install Rust (1.88.0, edition2024 + time 0.3.55 MSRV)
+        uses: dtolnay/rust-toolchain@1.88.0
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Apply Rust extension patch
+        run: |
+          mkdir -p rust-core/include
+          cp -R base/rust-core/. rust-core/
+          # 重编 XCFramework 需要 airlift.h；底座的头文件在预编译框架里。
+          cp base/AirliftFFI.xcframework/ios-arm64/Headers/airlift.h rust-core/include/airlift.h
+          PATCH_ROOT=. PATCH_SRC=patch/rust_ext python3 patch/apply_rust_patch.py
+          grep -n "al_read_device_info" rust-core/include/airlift.h
+
+      - name: Rebuild XCFramework
+        run: |
+          cp patch/rebuild_xcframework.sh ./rebuild.sh
+          # 兜底：patch 若被 Windows 存成 CRLF，shebang 会变成 /bin/bash^M
+          # 导致 "/bin/bash^M: bad interpreter"（exit 126）。这里强制去 \r，
+          # 并用 bash 显式调用，双保险。
+          tr -d '\r' < ./rebuild.sh > ./rebuild.sh.lf
+          mv ./rebuild.sh.lf ./rebuild.sh
+          chmod +x ./rebuild.sh
+          bash ./rebuild.sh
+
+      - name: Verify IMSI symbol exists
+        run: |
+          echo "===== XCFramework 结构自检 ====="
+          find AirliftFFI.xcframework -maxdepth 3 -type f | sort
+          for slice in ios-arm64 ios-arm64-simulator; do
+            test -f "AirliftFFI.xcframework/$slice/Headers/airlift.h" || { echo "::error::$slice 缺少 airlift.h"; exit 1; }
+            test -f "AirliftFFI.xcframework/$slice/Headers/module.modulemap" || { echo "::error::$slice 缺少 module.modulemap"; exit 1; }
+            grep -q 'module AirliftFFI' "AirliftFFI.xcframework/$slice/Headers/module.modulemap" || { echo "::error::$slice modulemap 模块名错误"; exit 1; }
+          done
+          LIB=$(find AirliftFFI.xcframework -name libairlift_ffi.a -type f | head -1)
+          echo "LIB=$LIB"
+          # 用 nm 查真正的符号表（不是 strings——strings 只能查到 dlsym 的字符串参数，
+          # 会误报"符号存在"）。nm 对静态库读 obj 可能有 attribute 警告，忽略 stderr 即可。
+          nm "$LIB" 2>/dev/null > /tmp/lib_syms.txt || true
+          echo "静态库符号行数: $(wc -l < /tmp/lib_syms.txt)"
+          for sym in al_read_device_info al_exploit_read_tree al_exploit_clear_dir al_exploit_export_wait_import; do
+            if grep -q "_$sym" /tmp/lib_syms.txt || grep -q "$sym" /tmp/lib_syms.txt; then
+              echo "✅ 静态库含符号 $sym"
+            else
+              echo "::error::重编框架缺少 $sym，构建中止"
+              exit 1
+            fi
+          done
+
+      - name: Upload rebuilt XCFramework
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirliftFFI-IMSI
+          path: AirliftFFI.xcframework
+          retention-days: 1
+
+  build:
+    needs: build-rust
+    runs-on: macos-15
+    steps:
+      - name: Checkout AirCard-iOS base
+        uses: actions/checkout@v4
+        with:
+          repository: Mak5er/AirCard-iOS
+          ref: main
+          path: base
+
+      - name: Checkout repo (patch.tar.gz)
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Restore patch sources from tar.gz
+        run: |
+          echo "===== 仓库根目录实际内容（诊断用） ====="
+          ls -la repo/
+          echo "=========================================="
+          PATCH_TAR=""
+          for cand in repo/patch.tar.gz \
+                      "repo/upload/IMSI版/patch.tar.gz" \
+                      repo/upload/patch.tar.gz \
+                      repo/patch/patch.tar.gz; do
+            if [ -f "$cand" ]; then PATCH_TAR="$cand"; break; fi
+          done
+          if [ -z "$PATCH_TAR" ]; then
+            echo "::error::仓库里找不到 patch.tar.gz。已检查根目录和 upload 子目录。请把 patch.tar.gz 放到仓库根目录（与 .github 平级）。"
+            exit 1
+          fi
+          echo "使用 patch 包: $PATCH_TAR"
+          tar xzf "$PATCH_TAR"
+          test -f patch/inject_license.py || { echo "::error::patch 解压不完整"; exit 1; }
+
+      - name: Select Xcode
+        run: |
+          XC=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; fi
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Download rebuilt IMSI framework
+        uses: actions/download-artifact@v4
+        with:
+          name: AirliftFFI-IMSI
+          path: rebuilt-fw
+
+      - name: Assemble project
+        run: |
+          cp -R base/ios-app ./ios-app
+          cp -R base/rust-core ./rust-core 2>/dev/null || true
+          cp -R base/AirliftFFI.xcframework ./AirliftFFI.xcframework
+          cp base/build-ipa.sh ./build-ipa.sh 2>/dev/null || true
+          cp base/project.yml ./project.yml 2>/dev/null || true
+          cp -R base/tests ./tests 2>/dev/null || true
+
+          # ===== 关键修复：保证 Rust 静态库的函数被链接进最终二进制 =====
+          # Swift 已改为直接静态调用 al_read_device_info 等，链接器会自动拉入
+          # 这些函数；但仍关闭 dead-strip 并加 -all_load 做双保险。
+          # 注意：旧版用精确字符串 replace，底座写法一变就静默失败 —— 这里改成
+          # 健壮注入 + 强制断言，写不进去立即报错，不再"假装成功"。
+          python3 - <<'PYEOF'
+          import sys
+          p = "project.yml"
+          s = open(p, encoding="utf-8").read()
+
+          # 1) 关闭 dead-strip：找到第一个 settings: 块，在其下插入
+          if "DEAD_CODE_STRIPPING" not in s:
+              lines = s.splitlines(keepends=True)
+              out, inserted = [], False
+              for ln in lines:
+                  out.append(ln)
+                  if not inserted and ln.strip() in ("settings:", "settings:  "):
+                      indent = ln[:len(ln) - len(ln.lstrip())] + "  "
+                      out.append(f"{indent}DEAD_CODE_STRIPPING: NO\n")
+                      inserted = True
+              if not inserted:
+                  print("::error::找不到 settings: 块，无法注入 DEAD_CODE_STRIPPING")
+                  sys.exit(1)
+              s = "".join(out)
+
+          # 2) -all_load：已有 OTHER_LDFLAGS 就追加；没有就在 settings 里新建
+          if "-all_load" not in s:
+              if "OTHER_LDFLAGS" in s:
+                  # 在任意 OTHER_LDFLAGS 行尾追加 -all_load（保留原值）
+                  lines = s.splitlines(keepends=True)
+                  out, done = [], False
+                  for ln in lines:
+                      if not done and "OTHER_LDFLAGS" in ln:
+                          stripped = ln.rstrip("\n")
+                          if stripped.rstrip().endswith('"'):
+                              idx = stripped.rfind('"')
+                              ln = stripped[:idx] + " -all_load" + stripped[idx:] + "\n"
+                          else:
+                              ln = stripped + " -all_load\n"
+                          done = True
+                      out.append(ln)
+                  s = "".join(out)
+              else:
+                  s = s.replace("DEAD_CODE_STRIPPING: NO",
+                                'DEAD_CODE_STRIPPING: NO\n    OTHER_LDFLAGS: "$(inherited) -all_load -lc++"', 1)
+
+          open(p, "w", encoding="utf-8").write(s)
+
+          # 3) 强制断言：两项都必须真正写进去了
+          assert "DEAD_CODE_STRIPPING: NO" in s, "DEAD_CODE_STRIPPING 未写入"
+          assert "-all_load" in s, "-all_load 未写入"
+          print("=== 构建设置修改结果（断言通过）===")
+          for line in s.splitlines():
+              if "DEAD_CODE_STRIPPING" in line or "OTHER_LDFLAGS" in line:
+                  print("  ", line.strip())
+          PYEOF
+          grep -n "DEAD_CODE_STRIPPING\|OTHER_LDFLAGS" project.yml
+
+          # upload-artifact@v4 上传目录时，实际保存的是「目录里的内容」，
+          # 下载到 rebuilt-fw 后不一定还有一层 AirliftFFI.xcframework。
+          echo "===== rebuilt-fw 实际内容（诊断用） ====="
+          find rebuilt-fw -maxdepth 2 -print | sort | head -80
+          echo "=========================================="
+          if [ -d rebuilt-fw/AirliftFFI.xcframework ]; then
+            IMSI_FW=rebuilt-fw/AirliftFFI.xcframework
+          elif [ -f rebuilt-fw/Info.plist ] || [ -d rebuilt-fw/ios-arm64 ] || [ -d rebuilt-fw/ios-arm64-simulator ]; then
+            IMSI_FW=rebuilt-fw
+          else
+            echo "::error::未找到 IMSI 版框架：rebuilt-fw 既没有 AirliftFFI.xcframework 子目录，也不像 XCFramework 根目录"
+            exit 1
+          fi
+          rm -rf AirliftFFI.xcframework
+          cp -R "$IMSI_FW" ./AirliftFFI.xcframework
+          echo "使用 IMSI 版 XCFramework（含 al_read_device_info）：$IMSI_FW"
+          test -f AirliftFFI.xcframework/ios-arm64/Headers/airlift.h || { echo "::error::最终框架缺少 airlift.h"; exit 1; }
+          test -f AirliftFFI.xcframework/ios-arm64/Headers/module.modulemap || { echo "::error::最终框架缺少 module.modulemap"; exit 1; }
+
+          # ===== 硬断言：Swift 已改为直接静态调用这 4 个函数，头文件必须有声明 =====
+          # 缺声明会在 Swift 编译时报 "cannot find 'al_read_device_info' in scope"。
+          # 这里提前检查，把问题定位到 XCFramework 头文件而不是淹没在编译日志里。
+          HEADER=AirliftFFI.xcframework/ios-arm64/Headers/airlift.h
+          for decl in al_read_device_info al_exploit_read_tree al_exploit_clear_dir al_exploit_export_wait_import; do
+            grep -q "$decl" "$HEADER" || { echo "::error::最终 airlift.h 缺少声明 $decl —— Swift 直接调用会编译失败"; exit 1; }
+          done
+          echo "✅ 头文件 4 个直接调用声明齐全"
+
+          python3 patch/inject_license.py
+
+          # ===== 去痕迹：清理底座源码里会编进二进制的作者/品牌痕迹 =====
+          # 只改 Swift 字符串字面量与注释里的文案（Mak5er/fengqing/捐赠鸣谢等），
+          # 词法感知，代码标识符/配对文件名/Bonjour service type/scheme 一律不碰。
+          # 放在 inject 之后，连注入进来的核心模块也一起清扫。
+          python3 patch/sanitize_base.py
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned IPA
+        run: |
+          # 同样兜底去 \r，防止换行符问题导致 bad interpreter
+          tr -d '\r' < ./build-ipa.sh > ./build-ipa.lf
+          mv ./build-ipa.lf ./build-ipa.sh
+          chmod +x build-ipa.sh
+          set +e
+          ./build-ipa.sh 2>&1 | tee xcodebuild_full.log
+          RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            echo "==================== FIRST ERRORS ===================="
+            grep -n -m 20 -E "error:|error \[|LD: |Undefined symbol|cannot find|No such module" xcodebuild_full.log || echo "no error line matched"
+            echo "====================================================="
+          fi
+          exit "$RC"
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: xcodebuild-log-IMSI
+          path: xcodebuild_full.log
+          retention-days: 3
+
+      # ===== 最终防线：在真正的应用二进制上查符号表 =====
+      # 之前的 strings 检查只看静态库 .a，符号会在链接/strip 阶段丢失却查不出来。
+      # 这里直接对 App 主可执行文件用 nm 查"已定义的外部符号"，缺一个就中止，
+      # 绝不产出一个"名字叫 IMSI 版但没有 IMSI 功能"的假 IPA。
+      - name: Verify symbols in final binary
+        run: |
+          APP="$(find build/DerivedData/Build/Products -name 'AirCard-iOS.app' -type d | head -1)/AirCard-iOS"
+          echo "APP=$APP"
+          test -f "$APP" || { echo "::error::找不到主可执行文件 $APP"; exit 1; }
+          nm -gU "$APP" > /tmp/final_syms.txt 2>/dev/null || nm "$APP" > /tmp/final_syms.txt 2>/dev/null || true
+          echo "符号表行数: $(wc -l < /tmp/final_syms.txt)"
+          for sym in al_read_device_info al_exploit_read_tree al_exploit_clear_dir al_exploit_export_wait_import; do
+            if grep -q "_$sym" /tmp/final_syms.txt || grep -q "$sym" /tmp/final_syms.txt; then
+              echo "✅ 最终二进制含符号 $sym"
+            else
+              echo "::error::最终二进制缺少 $sym —— dead-strip 未生效，构建中止"
+              echo "----- 前 40 个含 al_ 的符号 -----"
+              grep " al_" /tmp/final_syms.txt | head -40 || true
+              exit 1
+            fi
+          done
+
+      - name: Rename IPA
+        run: |
+          IPA=$(find . -name "*.ipa" -type f | head -1)
+          test -n "$IPA"
+          DIR=$(dirname "$IPA")
+          mv "$IPA" "$DIR/5GIPCC_锁卡版.ipa"
+          echo "path=$DIR/5GIPCC_锁卡版.ipa" >> $GITHUB_OUTPUT
+        id: renamed
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: 5GIPCC-锁卡版-IPA
+          path: ${{ steps.renamed.outputs.path }}
